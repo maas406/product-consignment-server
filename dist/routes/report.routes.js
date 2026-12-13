@@ -4,5 +4,6 @@ import { authenticate } from '../middleware/auth.js';
 const router = Router();
 router.use(authenticate);
 router.get('/dashboard', ReportController.getDashboard);
-router.get('/sales', ReportController.getSalesReport);
+router.get('/consignments', ReportController.getConsignmentReport);
+router.get('/payments', ReportController.getPaymentsReport);
 export default router;

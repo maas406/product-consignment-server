@@ -4,7 +4,7 @@ export class ProductController {
     static async getProducts(req, res, next) {
         try {
             const query = { ...req.query };
-            // If user is a consignor viewing list without explicit admin override, restrict to own products
+            // Consignors only see their own products; consignees browse the full catalog.
             if (req.user?.role === 'CONSIGNOR') {
                 query.consignorId = req.user.userId;
             }
@@ -26,7 +26,6 @@ export class ProductController {
     }
     static async createProduct(req, res, next) {
         try {
-            const consignorId = req.body.consignorId || req.user.userId;
             let imageUrl;
             if (req.file) {
                 imageUrl = `/uploads/${req.file.filename}`;
@@ -43,13 +42,11 @@ export class ProductController {
             else if (req.body.categoryId) {
                 categoryIds = [req.body.categoryId];
             }
-            const product = await ProductService.createProduct(consignorId, {
+            const product = await ProductService.createProduct(req.user.userId, {
                 ...req.body,
                 categoryIds,
                 quantity: req.body.quantity ? Number(req.body.quantity) : 0,
                 unitPrice: Number(req.body.unitPrice),
-                consignorRate: req.body.consignorRate ? Number(req.body.consignorRate) : undefined,
-                consigneeRate: req.body.consigneeRate ? Number(req.body.consigneeRate) : undefined,
                 imageUrl,
             });
             return sendSuccess(res, 'Product created successfully', product, 201);
@@ -60,7 +57,7 @@ export class ProductController {
     }
     static async updateProduct(req, res, next) {
         try {
-            const product = await ProductService.updateProduct(req.params.id, req.user.userId, req.user.role, {
+            const product = await ProductService.updateProduct(req.params.id, req.user.userId, {
                 ...req.body,
                 quantity: req.body.quantity !== undefined ? Number(req.body.quantity) : undefined,
                 unitPrice: req.body.unitPrice !== undefined ? Number(req.body.unitPrice) : undefined,
@@ -73,7 +70,7 @@ export class ProductController {
     }
     static async deleteProduct(req, res, next) {
         try {
-            const result = await ProductService.deleteProduct(req.params.id, req.user.userId, req.user.role);
+            const result = await ProductService.deleteProduct(req.params.id, req.user.userId);
             return sendSuccess(res, result.message);
         }
         catch (error) {

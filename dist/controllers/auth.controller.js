@@ -46,4 +46,13 @@ export class AuthController {
             next(error);
         }
     }
+    static async deleteAccount(req, res, next) {
+        try {
+            const result = await AuthService.deleteAccount(req.user.userId);
+            return sendSuccess(res, result.message);
+        }
+        catch (error) {
+            next(error);
+        }
+    }
 }

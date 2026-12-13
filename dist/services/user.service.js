@@ -69,7 +69,6 @@ export class UserService {
                         products: true,
                         consignmentsSent: true,
                         consignmentsReceived: true,
-                        sales: true,
                     },
                 },
             },

@@ -10,11 +10,21 @@ export class ReportController {
             next(error);
         }
     }
-    static async getSalesReport(req, res, next) {
+    static async getConsignmentReport(req, res, next) {
+        try {
+            const { status, startDate, endDate } = req.query;
+            const data = await ReportService.getConsignmentReport(req.user.userId, req.user.role, status, startDate, endDate);
+            return sendSuccess(res, 'Consignment report generated', data);
+        }
+        catch (error) {
+            next(error);
+        }
+    }
+    static async getPaymentsReport(req, res, next) {
         try {
             const { startDate, endDate } = req.query;
-            const data = await ReportService.getSalesReport(startDate, endDate);
-            return sendSuccess(res, 'Sales report generated', data);
+            const data = await ReportService.getPaymentsReport(req.user.userId, req.user.role, startDate, endDate);
+            return sendSuccess(res, 'Payments report generated', data);
         }
         catch (error) {
             next(error);

@@ -1,7 +1,11 @@
 import { prisma } from '../config/prisma.js';
-import { NotFoundError } from '../utils/errors.js';
+import { NotFoundError, BadRequestError, ForbiddenError } from '../utils/errors.js';
+const num = (v) => Number(v || 0);
 export class ReturnService {
     static async createReturn(requestedBy, data) {
+        if (!Number.isInteger(data.quantity) || data.quantity <= 0) {
+            throw new BadRequestError('Quantity must be a positive whole number');
+        }
         const product = await prisma.product.findUnique({
             where: { id: data.productId },
             include: { consignor: true },
@@ -9,6 +13,50 @@ export class ReturnService {
         if (!product) {
             throw new NotFoundError('Product not found');
         }
+        const requestingUser = await prisma.user.findUnique({ where: { id: requestedBy } });
+        // Any return must reference a consignment that the requester is a party to.
+        if (data.consignmentId) {
+            const consignment = await prisma.consignment.findUnique({
+                where: { id: data.consignmentId },
+                include: { items: true },
+            });
+            if (!consignment) {
+                throw new NotFoundError('Consignment not found');
+            }
+            const isParty = consignment.consignorId === requestedBy || consignment.consigneeId === requestedBy;
+            if (!isParty) {
+                throw new ForbiddenError('You are not a party to this consignment');
+            }
+            const consignmentItem = consignment.items.find((it) => it.productId === data.productId);
+            if (!consignmentItem) {
+                throw new BadRequestError('Product is not part of this consignment');
+            }
+            if (data.quantity > consignmentItem.quantity - consignmentItem.quantityReturned) {
+                throw new BadRequestError(`Cannot return more than the remaining quantity (${consignmentItem.quantity - consignmentItem.quantityReturned}) of ${product.name} in this consignment`);
+            }
+        }
+        else if (requestingUser?.role === 'CONSIGNOR') {
+            // A consignor starting a return without a consignment reference must own the product.
+            if (product.consignorId !== requestedBy) {
+                throw new ForbiddenError('You can only return your own products');
+            }
+        }
+        // Record the monetary value of the returned goods so it can reduce the
+        // consignee's outstanding balance. Prefer the accepted consignment unit
+        // price, falling back to the product's current price.
+        let unitPrice = Number(product.unitPrice);
+        if (data.consignmentId) {
+            const consignmentItem = await prisma.consignmentItem.findFirst({
+                where: {
+                    consignmentId: data.consignmentId,
+                    productId: data.productId,
+                },
+            });
+            if (consignmentItem) {
+                unitPrice = Number(consignmentItem.unitPrice);
+            }
+        }
+        const value = num(unitPrice * data.quantity);
         const returnNumber = `RET-${Date.now().toString().slice(-8)}`;
         const returnRecord = await prisma.return.create({
             data: {
@@ -16,6 +64,7 @@ export class ReturnService {
                 productId: data.productId,
                 consignmentId: data.consignmentId,
                 quantity: data.quantity,
+                value,
                 reason: data.reason,
                 status: 'PENDING',
                 requestedBy,
@@ -25,7 +74,6 @@ export class ReturnService {
             },
         });
         // Notify consignor if requested by consignee, or consignee if requested by consignor
-        const requestingUser = await prisma.user.findUnique({ where: { id: requestedBy } });
         const targetUserId = requestingUser?.role === 'CONSIGNEE' ? product.consignorId : requestedBy;
         if (targetUserId && targetUserId !== requestedBy) {
             await prisma.notification.create({
@@ -70,7 +118,22 @@ export class ReturnService {
                 orderBy: { createdAt: 'desc' },
                 include: {
                     product: true,
-                    consignment: true,
+                    consignment: {
+                        include: {
+                            consignor: {
+                                select: { id: true, firstName: true, lastName: true },
+                            },
+                            consignee: {
+                                select: { id: true, firstName: true, lastName: true },
+                            },
+                        },
+                    },
+                    requestedByUser: {
+                        select: { id: true, firstName: true, lastName: true, role: true },
+                    },
+                    processedByUser: {
+                        select: { id: true, firstName: true, lastName: true, role: true },
+                    },
                 },
             }),
             prisma.return.count({ where }),
@@ -97,7 +160,8 @@ export class ReturnService {
             return returnRecord;
         }
         return prisma.$transaction(async (tx) => {
-            // If APPROVED or COMPLETED, restock product back into available inventory
+            // If the return is approved, restock the product and track the returned
+            // quantity against the consignment item so quantities can never exceed.
             if ((status === 'APPROVED' || status === 'COMPLETED') && returnRecord.status === 'PENDING') {
                 const product = returnRecord.product;
                 const newQty = product.quantity + returnRecord.quantity;
@@ -120,6 +184,15 @@ export class ReturnService {
                         createdById: processedBy,
                     },
                 });
+                if (returnRecord.consignmentId) {
+                    await tx.consignmentItem.updateMany({
+                        where: {
+                            consignmentId: returnRecord.consignmentId,
+                            productId: returnRecord.productId,
+                        },
+                        data: { quantityReturned: { increment: returnRecord.quantity } },
+                    });
+                }
             }
             const updated = await tx.return.update({
                 where: { id },

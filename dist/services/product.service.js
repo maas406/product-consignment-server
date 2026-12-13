@@ -19,7 +19,6 @@ export class ProductService {
             where.OR = [
                 { name: { contains: query.search, mode: 'insensitive' } },
                 { sku: { contains: query.search, mode: 'insensitive' } },
-                { barcode: { contains: query.search, mode: 'insensitive' } },
                 { description: { contains: query.search, mode: 'insensitive' } },
             ];
         }
@@ -81,7 +80,6 @@ export class ProductService {
         return product;
     }
     static async createProduct(consignorId, data) {
-        // Generate SKU if not provided
         const skuToUse = data.sku && data.sku.trim() !== ''
             ? data.sku.trim()
             : `SKU-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
@@ -91,7 +89,6 @@ export class ProductService {
         if (existingSku) {
             throw new ConflictError('Product with this SKU already exists');
         }
-        // Determine category IDs to connect
         let connectCategoryIds = [];
         if (data.categoryIds && Array.isArray(data.categoryIds) && data.categoryIds.length > 0) {
             connectCategoryIds = data.categoryIds;
@@ -106,11 +103,8 @@ export class ProductService {
                 name: data.name,
                 description: data.description,
                 sku: skuToUse,
-                barcode: data.barcode,
                 quantity: initialQuantity,
                 unitPrice: data.unitPrice,
-                consignorRate: data.consignorRate,
-                consigneeRate: data.consigneeRate,
                 status: initialQuantity > 0 ? 'AVAILABLE' : 'OUT_OF_STOCK',
                 categories: connectCategoryIds.length > 0
                     ? { connect: connectCategoryIds.map((id) => ({ id })) }
@@ -144,12 +138,12 @@ export class ProductService {
         }
         return product;
     }
-    static async updateProduct(id, userId, userRole, data) {
+    static async updateProduct(id, userId, data) {
         const product = await prisma.product.findUnique({ where: { id } });
         if (!product) {
             throw new NotFoundError('Product not found');
         }
-        if (userRole !== 'ADMIN' && product.consignorId !== userId) {
+        if (product.consignorId !== userId) {
             throw new ForbiddenError('You can only update your own products');
         }
         if (data.sku && data.sku !== product.sku) {
@@ -185,12 +179,12 @@ export class ProductService {
         });
         return updatedProduct;
     }
-    static async deleteProduct(id, userId, userRole) {
+    static async deleteProduct(id, userId) {
         const product = await prisma.product.findUnique({ where: { id } });
         if (!product) {
             throw new NotFoundError('Product not found');
         }
-        if (userRole !== 'ADMIN' && product.consignorId !== userId) {
+        if (product.consignorId !== userId) {
             throw new ForbiddenError('You can only delete your own products');
         }
         await prisma.product.delete({ where: { id } });

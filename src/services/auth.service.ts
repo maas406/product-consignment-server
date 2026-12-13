@@ -207,4 +207,42 @@ export class AuthService {
 
     return { message: 'Password changed successfully' }
   }
+
+  static async deleteAccount(userId: string) {
+    const user = await prisma.user.findUnique({ where: { id: userId } })
+    if (!user) {
+      throw new NotFoundError('User not found')
+    }
+
+    const [consignmentsSent, consignmentsReceived, paymentsMade, paymentsReceived] =
+      await Promise.all([
+        prisma.consignment.count({ where: { consignorId: userId } }),
+        prisma.consignment.count({ where: { consigneeId: userId } }),
+        prisma.payment.count({ where: { payerId: userId } }),
+        prisma.payment.count({ where: { receiverId: userId } }),
+      ])
+
+    // Consignment and payment history must be preserved, so an account that
+    // holds any of these records cannot be deleted. Users are expected to
+    // settle and close out consignments before removing their account.
+    if (consignmentsSent > 0 || consignmentsReceived > 0) {
+      throw new ConflictError(
+        'Your account has consignment history and cannot be deleted. Settle outstanding consignments first.'
+      )
+    }
+    if (paymentsMade > 0 || paymentsReceived > 0) {
+      throw new ConflictError(
+        'Your account has payment history and cannot be deleted. Settle outstanding payments first.'
+      )
+    }
+
+    await prisma.$transaction([
+      prisma.activityLog.deleteMany({ where: { userId } }),
+      prisma.notification.deleteMany({ where: { userId } }),
+      prisma.profile.deleteMany({ where: { userId } }),
+      prisma.user.delete({ where: { id: userId } }),
+    ])
+
+    return { message: 'Account deleted successfully' }
+  }
 }

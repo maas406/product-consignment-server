@@ -5,7 +5,7 @@ import { env } from '../config/env.js'
 export interface JwtPayload {
   userId: string
   email: string
-  role: 'ADMIN' | 'CONSIGNOR' | 'CONSIGNEE'
+  role: 'CONSIGNOR' | 'CONSIGNEE'
 }
 
 export const hashPassword = async (password: string): Promise<string> => {

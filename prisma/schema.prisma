@@ -28,15 +28,12 @@ enum ConsignmentStatus {
   REQUESTED
   ACCEPTED
   REJECTED
-  DISPATCHED
   COMPLETED
-  CANCELLED
 }
 
 enum PaymentStatus {
   PAID
   PENDING
-  FAILED
 }
 
 enum PaymentMethod {
@@ -50,7 +47,6 @@ enum PaymentCategory {
 
 enum StockMovementType {
   CONSIGNMENT_OUT
-  SALE
   RETURN
   RESTOCK
   ADJUSTMENT
@@ -68,7 +64,7 @@ model User {
   firstName  String
   lastName   String
   email      String     @unique
-  phone      String?    
+  phone      String?
   password   String
   role       Role
   status     UserStatus @default(ACTIVE)
@@ -83,16 +79,14 @@ model User {
   consignmentsSent     Consignment[] @relation("ConsignorSent")
   consignmentsReceived Consignment[] @relation("ConsigneeReceived")
 
-  sales Sale[] @relation("ConsigneeSales")
-
   paymentsMade     Payment[] @relation("PaymentsMade")
   paymentsReceived Payment[] @relation("PaymentsReceived")
 
-  commissionsAsConsignor Commission[] @relation("ConsignorCommissions")
-  commissionsAsConsignee Commission[] @relation("ConsigneeCommissions")
-
   notifications Notification[]
   activityLogs  ActivityLog[]
+
+  returnsRequested Return[] @relation("ReturnRequestedBy")
+  returnsProcessed Return[] @relation("ReturnProcessedBy")
 
   @@index([role])
   @@index([status])
@@ -141,19 +135,15 @@ model Product {
   description String?
 
   sku     String? @unique
-  barcode String? @unique
 
   quantity Int @default(0)
 
-  unitPrice     Decimal  @db.Decimal(10, 2)
-  consignorRate Decimal? @db.Decimal(5, 2)
-  consigneeRate Decimal? @db.Decimal(5, 2)
+  unitPrice Decimal @db.Decimal(10, 2)
 
   status ProductStatus @default(AVAILABLE)
 
   images           ProductImage[]
   consignmentItems ConsignmentItem[]
-  saleItems        SaleItem[]
   returns          Return[]
   stockMovements   StockMovement[]
 
@@ -181,10 +171,10 @@ model Consignment {
   code String @unique // CSG-1001
 
   consignorId String
-  consignor   User   @relation("ConsignorSent", fields: [consignorId], references: [id], onDelete: Cascade)
+  consignor   User   @relation("ConsignorSent", fields: [consignorId], references: [id], onDelete: Restrict)
 
   consigneeId String
-  consignee   User   @relation("ConsigneeReceived", fields: [consigneeId], references: [id], onDelete: Cascade)
+  consignee   User   @relation("ConsigneeReceived", fields: [consigneeId], references: [id], onDelete: Restrict)
 
   status ConsignmentStatus @default(REQUESTED)
   notes  String?
@@ -192,8 +182,9 @@ model Consignment {
   totalQuantity Int     @default(0)
   totalAmount   Decimal @default(0) @db.Decimal(10, 2)
 
-  items   ConsignmentItem[]
-  returns Return[]
+  items    ConsignmentItem[]
+  returns  Return[]
+  payments Payment[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -213,7 +204,6 @@ model ConsignmentItem {
   product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
 
   quantity         Int
-  quantitySold     Int @default(0)
   quantityReturned Int @default(0)
 
   unitPrice Decimal @db.Decimal(10, 2)
@@ -222,66 +212,19 @@ model ConsignmentItem {
   updatedAt DateTime @updatedAt
 }
 
-model Sale {
-  id String @id @default(uuid())
-
-  receiptNumber String @unique // INV-10001
-
-  consigneeId String
-  consignee   User   @relation("ConsigneeSales", fields: [consigneeId], references: [id], onDelete: Cascade)
-
-  totalAmount       Decimal @db.Decimal(10, 2)
-  consignorEarnings Decimal @default(0) @db.Decimal(10, 2)
-  consigneeEarnings Decimal @default(0) @db.Decimal(10, 2)
-  adminEarnings     Decimal @default(0) @db.Decimal(10, 2)
-
-  paymentMethod PaymentMethod @default(CASH)
-  paymentStatus PaymentStatus @default(PAID)
-
-  customerName  String?
-  customerPhone String?
-  notes         String?
-
-  items       SaleItem[]
-  commissions Commission[]
-
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-
-  @@index([consigneeId])
-  @@index([createdAt])
-}
-
-model SaleItem {
-  id String @id @default(uuid())
-
-  saleId String
-  sale   Sale   @relation(fields: [saleId], references: [id], onDelete: Cascade)
-
-  productId String
-  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
-
-  quantity   Int
-  unitPrice  Decimal @db.Decimal(10, 2)
-  totalPrice Decimal @db.Decimal(10, 2)
-
-  consignorShare Decimal @db.Decimal(10, 2)
-  consigneeShare Decimal @db.Decimal(10, 2)
-  adminShare     Decimal @db.Decimal(10, 2)
-
-  createdAt DateTime @default(now())
-}
-
 model Payment {
   id String @id @default(uuid())
 
   reference String @unique
 
   payerId String
-  payer   User   @relation("PaymentsMade", fields: [payerId], references: [id], onDelete: Cascade)
+  payer   User   @relation("PaymentsMade", fields: [payerId], references: [id], onDelete: Restrict)
 
   receiverId String
-  receiver   User   @relation("PaymentsReceived", fields: [receiverId], references: [id], onDelete: Cascade)
+  receiver   User   @relation("PaymentsReceived", fields: [receiverId], references: [id], onDelete: Restrict)
+
+  consignmentId String?
+  consignment   Consignment? @relation(fields: [consignmentId], references: [id], onDelete: SetNull)
 
   amount   Decimal         @db.Decimal(10, 2)
   category PaymentCategory @default(SETTLEMENT)
@@ -294,32 +237,7 @@ model Payment {
 
   @@index([payerId])
   @@index([receiverId])
-}
-
-model Commission {
-  id String @id @default(uuid())
-
-  saleId String
-  sale   Sale   @relation(fields: [saleId], references: [id], onDelete: Cascade)
-
-  consignorId String
-  consignor   User   @relation("ConsignorCommissions", fields: [consignorId], references: [id], onDelete: Cascade)
-
-  consigneeId String
-  consignee   User   @relation("ConsigneeCommissions", fields: [consigneeId], references: [id], onDelete: Cascade)
-
-  saleAmount     Decimal @db.Decimal(10, 2)
-  consignorShare Decimal @db.Decimal(10, 2)
-  consigneeShare Decimal @db.Decimal(10, 2)
-  adminShare     Decimal @db.Decimal(10, 2)
-
-  isSettled Boolean @default(false)
-
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-
-  @@index([consignorId])
-  @@index([consigneeId])
+  @@index([consignmentId])
 }
 
 model Return {
@@ -334,12 +252,16 @@ model Return {
   product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
 
   quantity Int
+  value    Decimal  @default(0) @db.Decimal(10, 2)
   reason   String
 
   status ReturnStatus @default(PENDING)
 
   requestedBy String
+  requestedByUser User? @relation("ReturnRequestedBy", fields: [requestedBy], references: [id], onDelete: SetNull)
+
   processedBy String?
+  processedByUser User? @relation("ReturnProcessedBy", fields: [processedBy], references: [id], onDelete: SetNull)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

@@ -28,3 +28,5 @@ lerna-debug.log*
 .DS_Store
 .vercel
 .env*.local
+# built frontend copy
+public/

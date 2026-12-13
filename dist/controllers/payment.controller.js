@@ -8,7 +8,7 @@ export class PaymentController {
                 throw new ForbiddenError('Only consignors can record cash payments');
             }
             const consignorId = req.user.userId;
-            const payerId = req.body.payerId || req.body.receiverId;
+            const payerId = req.body.payerId;
             if (!payerId) {
                 throw new BadRequestError('Consignee (payer) ID is required');
             }
@@ -17,6 +17,7 @@ export class PaymentController {
                 receiverId: consignorId,
                 amount: Number(req.body.amount),
                 category: req.body.category,
+                consignmentId: req.body.consignmentId,
                 notes: req.body.notes,
             });
             return sendSuccess(res, 'Cash payment recorded successfully', payment, 201);

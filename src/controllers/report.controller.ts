@@ -13,11 +13,36 @@ export class ReportController {
     }
   }
 
-  static async getSalesReport(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  static async getConsignmentReport(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+    try {
+      const { status, startDate, endDate } = req.query as {
+        status?: string
+        startDate?: string
+        endDate?: string
+      }
+      const data = await ReportService.getConsignmentReport(
+        req.user!.userId,
+        req.user!.role,
+        status,
+        startDate,
+        endDate
+      )
+      return sendSuccess(res, 'Consignment report generated', data)
+    } catch (error) {
+      next(error)
+    }
+  }
+
+  static async getPaymentsReport(req: AuthenticatedRequest, res: Response, next: NextFunction) {
     try {
       const { startDate, endDate } = req.query as { startDate?: string; endDate?: string }
-      const data = await ReportService.getSalesReport(startDate, endDate)
-      return sendSuccess(res, 'Sales report generated', data)
+      const data = await ReportService.getPaymentsReport(
+        req.user!.userId,
+        req.user!.role,
+        startDate,
+        endDate
+      )
+      return sendSuccess(res, 'Payments report generated', data)
     } catch (error) {
       next(error)
     }

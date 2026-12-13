@@ -1,5 +1,5 @@
 import { prisma } from '../config/prisma.js'
-import { NotFoundError } from '../utils/errors.js'
+import { NotFoundError, ForbiddenError, BadRequestError } from '../utils/errors.js'
 
 export class InventoryService {
   static async getInventoryOverview(consignorId?: string) {
@@ -79,6 +79,12 @@ export class InventoryService {
     const product = await prisma.product.findUnique({ where: { id: productId } })
     if (!product) {
       throw new NotFoundError('Product not found')
+    }
+    if (product.consignorId !== userId) {
+      throw new ForbiddenError('You can only adjust stock for your own products')
+    }
+    if (adjustedQuantity < 0) {
+      throw new BadRequestError('Adjusted quantity cannot be negative')
     }
 
     const previousQuantity = product.quantity

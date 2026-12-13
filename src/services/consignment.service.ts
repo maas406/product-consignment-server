@@ -2,6 +2,17 @@ import { prisma } from '../config/prisma.js'
 import { NotFoundError, BadRequestError, ForbiddenError } from '../utils/errors.js'
 import { ConsignmentStatus } from '@prisma/client'
 
+// Allowed status transitions per business workflow:
+//   REQUESTED -> ACCEPTED (consignor accepts & hands over)
+//   REQUESTED -> REJECTED (consignor declines)
+//   ACCEPTED  -> COMPLETED (consignee confirms completion/settlement)
+const TRANSITIONS: Record<ConsignmentStatus, ConsignmentStatus[]> = {
+  REQUESTED: ['ACCEPTED', 'REJECTED'],
+  ACCEPTED: ['COMPLETED'],
+  REJECTED: [],
+  COMPLETED: [],
+}
+
 export class ConsignmentService {
   // Consignee requests products from Consignor
   static async requestConsignment(
@@ -23,16 +34,44 @@ export class ConsignmentService {
       throw new BadRequestError('Invalid consignor user specified')
     }
 
+    if (consignor.id === consigneeId) {
+      throw new BadRequestError('You cannot request products from yourself')
+    }
+
+    const consignee = await prisma.user.findUnique({
+      where: { id: consigneeId },
+    })
+    if (!consignee || consignee.role !== 'CONSIGNEE') {
+      throw new BadRequestError('Invalid consignee user')
+    }
+
+    const itemProductIds = data.items.map((item) => item.productId)
+    if (new Set(itemProductIds).size !== itemProductIds.length) {
+      throw new BadRequestError('Duplicate products are not allowed in a request')
+    }
+
+    const products = await prisma.product.findMany({
+      where: { id: { in: itemProductIds } },
+    })
+
     let totalQuantity = 0
     let totalAmount = 0
     const itemsData: any[] = []
 
     for (const item of data.items) {
-      const product = await prisma.product.findUnique({
-        where: { id: item.productId },
-      })
+      if (!Number.isInteger(item.quantity) || item.quantity <= 0) {
+        throw new BadRequestError('Quantity must be a positive whole number')
+      }
+
+      const product = products.find((p) => p.id === item.productId)
       if (!product) {
         throw new NotFoundError(`Product ${item.productId} not found`)
+      }
+      if (product.consignorId !== data.consignorId) {
+        throw new ForbiddenError(`Product ${product.name} does not belong to the requested consignor`)
+      }
+      if (product.status !== 'AVAILABLE') {
+        throw new BadRequestError(`Product ${product.name} is not available for consignment`)
       }
 
       const unitPrice = Number(product.unitPrice)
@@ -42,14 +81,14 @@ export class ConsignmentService {
       itemsData.push({
         productId: item.productId,
         quantity: item.quantity,
-        unitPrice: unitPrice,
+        unitPrice,
       })
     }
 
     const consignmentCode = `CSG-${Date.now().toString().slice(-6)}`
 
-    const consignment = await prisma.$transaction(async (tx) => {
-      const created = await tx.consignment.create({
+    const [consignment] = await prisma.$transaction([
+      prisma.consignment.create({
         data: {
           code: consignmentCode,
           consignorId: data.consignorId,
@@ -67,25 +106,21 @@ export class ConsignmentService {
           consignor: { select: { id: true, firstName: true, lastName: true, email: true } },
           consignee: { select: { id: true, firstName: true, lastName: true, email: true } },
         },
-      })
-
-      // Send Notification to Consignor
-      await tx.notification.create({
+      }),
+      prisma.notification.create({
         data: {
           userId: data.consignorId,
           title: 'New Product Request from Consignee',
-          message: `Consignee ${created.consignee.firstName} ${created.consignee.lastName} requested ${totalQuantity} items (${consignmentCode})`,
+          message: `Consignee ${consignee?.firstName || ''} ${consignee?.lastName || ''} requested ${totalQuantity} items (${consignmentCode})`,
           type: 'INFO',
         },
-      })
-
-      return created
-    })
+      }),
+    ])
 
     return consignment
   }
 
-  // Consignor dispatches directly
+  // Consignor dispatches directly to a consignee
   static async createConsignment(
     consignorId: string,
     data: {
@@ -94,7 +129,6 @@ export class ConsignmentService {
       items: Array<{
         productId: string
         quantity: number
-        unitPrice: number
       }>
     }
   ) {
@@ -106,18 +140,44 @@ export class ConsignmentService {
       throw new BadRequestError('Invalid consignee user specified')
     }
 
+    if (consignee.id === consignorId) {
+      throw new BadRequestError('You cannot consign products to yourself')
+    }
+
+    const consignor = await prisma.user.findUnique({
+      where: { id: consignorId },
+    })
+
+    const itemProductIds = data.items.map((item) => item.productId)
+    if (new Set(itemProductIds).size !== itemProductIds.length) {
+      throw new BadRequestError('Duplicate products are not allowed in a consignment')
+    }
+
+    const products = await prisma.product.findMany({
+      where: { id: { in: itemProductIds } },
+    })
+
     let totalQuantity = 0
     let totalAmount = 0
+    let itemsData: any[] = []
+    const stockMovements: any[] = []
+    const productUpdates: any[] = []
+    const consignmentCode = `CSG-${Date.now().toString().slice(-6)}`
 
     for (const item of data.items) {
-      const product = await prisma.product.findUnique({
-        where: { id: item.productId },
-      })
+      if (!Number.isInteger(item.quantity) || item.quantity <= 0) {
+        throw new BadRequestError('Quantity must be a positive whole number')
+      }
+
+      const product = products.find((p) => p.id === item.productId)
       if (!product) {
         throw new NotFoundError(`Product ${item.productId} not found`)
       }
       if (product.consignorId !== consignorId) {
         throw new ForbiddenError(`Product ${product.name} does not belong to you`)
+      }
+      if (product.status !== 'AVAILABLE') {
+        throw new BadRequestError(`Product ${product.name} is not available for consignment`)
       }
       if (product.quantity < item.quantity) {
         throw new BadRequestError(
@@ -125,14 +185,41 @@ export class ConsignmentService {
         )
       }
 
+      // Unit price is always taken from the product record — never from the client
+      const unitPrice = Number(product.unitPrice)
       totalQuantity += item.quantity
-      totalAmount += item.quantity * item.unitPrice
+      totalAmount += item.quantity * unitPrice
+
+      const newQty = product.quantity - item.quantity
+      productUpdates.push(
+        prisma.product.update({
+          where: { id: product.id },
+          data: {
+            quantity: newQty,
+            status: newQty === 0 ? 'OUT_OF_STOCK' : product.status,
+          },
+        })
+      )
+      stockMovements.push({
+        productId: product.id,
+        type: 'CONSIGNMENT_OUT',
+        quantity: item.quantity,
+        previousQuantity: product.quantity,
+        newQuantity: newQty,
+        reference: consignmentCode,
+        notes: `Consigned to ${consignee.firstName}`,
+        createdById: consignorId,
+      })
+
+      itemsData.push({
+        productId: item.productId,
+        quantity: item.quantity,
+        unitPrice,
+      })
     }
 
-    const consignmentCode = `CSG-${Date.now().toString().slice(-6)}`
-
-    const consignment = await prisma.$transaction(async (tx) => {
-      const created = await tx.consignment.create({
+    const [created] = await prisma.$transaction([
+      prisma.consignment.create({
         data: {
           code: consignmentCode,
           consignorId,
@@ -142,11 +229,7 @@ export class ConsignmentService {
           totalQuantity,
           totalAmount,
           items: {
-            create: data.items.map((item) => ({
-              productId: item.productId,
-              quantity: item.quantity,
-              unitPrice: item.unitPrice,
-            })),
+            create: itemsData,
           },
         },
         include: {
@@ -154,50 +237,20 @@ export class ConsignmentService {
           consignor: { select: { firstName: true, lastName: true, email: true } },
           consignee: { select: { firstName: true, lastName: true, email: true } },
         },
-      })
-
-      // Deduct stock immediately for direct consignor dispatch
-      for (const item of data.items) {
-        const product = await tx.product.findUnique({ where: { id: item.productId } })
-        if (product) {
-          const newQty = product.quantity - item.quantity
-          await tx.product.update({
-            where: { id: product.id },
-            data: {
-              quantity: newQty,
-              status: newQty === 0 ? 'OUT_OF_STOCK' : product.status,
-            },
-          })
-
-          await tx.stockMovement.create({
-            data: {
-              productId: product.id,
-              type: 'CONSIGNMENT_OUT',
-              quantity: item.quantity,
-              previousQuantity: product.quantity,
-              newQuantity: newQty,
-              reference: consignmentCode,
-              notes: `Consigned to ${created.consignee.firstName}`,
-              createdById: consignorId,
-            },
-          })
-        }
-      }
-
-      // Notification
-      await tx.notification.create({
+      }),
+      ...productUpdates,
+      prisma.stockMovement.createMany({ data: stockMovements }),
+      prisma.notification.create({
         data: {
           userId: data.consigneeId,
           title: 'New Consignment Dispatched',
-          message: `Consignment (${consignmentCode}) from ${created.consignor.firstName} has been dispatched to you`,
+          message: `Consignment (${consignmentCode}) from ${consignor?.firstName || ''} has been dispatched to you`,
           type: 'INFO',
         },
-      })
+      }),
+    ])
 
-      return created
-    })
-
-    return consignment
+    return created
   }
 
   static async getConsignments(query: {
@@ -257,6 +310,7 @@ export class ConsignmentService {
         consignee: { select: { id: true, firstName: true, lastName: true, email: true, phone: true } },
         items: { include: { product: { include: { categories: true, images: true } } } },
         returns: true,
+        payments: true,
       },
     })
 
@@ -290,34 +344,65 @@ export class ConsignmentService {
       throw new NotFoundError('Consignment not found')
     }
 
-    if (userRole === 'CONSIGNOR' && consignment.consignorId !== userId) {
-      throw new ForbiddenError('Only the assigned consignor can update this consignment')
+    // Only parties to the consignment may update it
+    if (consignment.consignorId !== userId && consignment.consigneeId !== userId) {
+      throw new ForbiddenError('You are not a party to this consignment')
+    }
+
+    // Allowed transitions
+    const allowed = TRANSITIONS[consignment.status] || []
+    if (!allowed.includes(status)) {
+      throw new BadRequestError(
+        `Cannot transition consignment from ${consignment.status} to ${status}`
+      )
+    }
+
+    // Role-permission per transition
+    if ((status === 'ACCEPTED' || status === 'REJECTED') && userRole !== 'CONSIGNOR') {
+      throw new ForbiddenError('Only the consignor can accept or reject a request')
+    }
+    if (status === 'ACCEPTED' || status === 'REJECTED') {
+      if (consignment.consignorId !== userId) {
+        throw new ForbiddenError('Only the assigned consignor can respond to this request')
+      }
+    }
+    if (status === 'COMPLETED') {
+      if (userRole !== 'CONSIGNEE' || consignment.consigneeId !== userId) {
+        throw new ForbiddenError('Only the consignee can mark this consignment as completed')
+      }
     }
 
     if (consignment.status === status) {
       return consignment
     }
 
-    return prisma.$transaction(async (tx) => {
-      // If Consignor accepts a REQUESTED consignment, reserve and deduct product stock
-      if (status === 'ACCEPTED' && consignment.status === 'REQUESTED') {
-        for (const item of consignment.items) {
-          const product = item.product
-          if (product.quantity < item.quantity) {
-            throw new BadRequestError(`Product ${product.name} has insufficient stock to fulfill request`)
-          }
+    const operations: any[] = []
 
-          const newQty = product.quantity - item.quantity
+    // Accepting a REQUESTED consignment reserves & deducts stock from the consignor
+    if (status === 'ACCEPTED' && consignment.status === 'REQUESTED') {
+      for (const item of consignment.items) {
+        const product = item.product
+        if (product.status !== 'AVAILABLE') {
+          throw new BadRequestError(`Product ${product.name} is not available for consignment`)
+        }
+        if (product.quantity < item.quantity) {
+          throw new BadRequestError(`Product ${product.name} has insufficient stock to fulfill request`)
+        }
 
-          await tx.product.update({
+        const newQty = product.quantity - item.quantity
+
+        operations.push(
+          prisma.product.update({
             where: { id: product.id },
             data: {
               quantity: newQty,
               status: newQty === 0 ? 'OUT_OF_STOCK' : product.status,
             },
           })
+        )
 
-          await tx.stockMovement.create({
+        operations.push(
+          prisma.stockMovement.create({
             data: {
               productId: product.id,
               type: 'CONSIGNMENT_OUT',
@@ -329,10 +414,12 @@ export class ConsignmentService {
               createdById: userId,
             },
           })
-        }
+        )
       }
+    }
 
-      const updated = await tx.consignment.update({
+    operations.push(
+      prisma.consignment.update({
         where: { id },
         data: {
           status,
@@ -344,10 +431,12 @@ export class ConsignmentService {
           consignee: { select: { firstName: true, lastName: true, email: true } },
         },
       })
+    )
 
-      // Notify Consignee / Consignor
-      const recipientId = userRole === 'CONSIGNOR' ? consignment.consigneeId : consignment.consignorId
-      await tx.notification.create({
+    // Notify the other party
+    const recipientId = userRole === 'CONSIGNOR' ? consignment.consigneeId : consignment.consignorId
+    operations.push(
+      prisma.notification.create({
         data: {
           userId: recipientId,
           title: `Consignment ${status}`,
@@ -355,8 +444,10 @@ export class ConsignmentService {
           type: status === 'ACCEPTED' ? 'SUCCESS' : 'INFO',
         },
       })
+    )
 
-      return updated
-    })
+    const [updated] = await prisma.$transaction(operations)
+
+    return updated
   }
 }

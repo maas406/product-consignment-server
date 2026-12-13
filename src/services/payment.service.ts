@@ -1,6 +1,10 @@
 import { prisma } from '../config/prisma.js'
 import { NotFoundError, BadRequestError } from '../utils/errors.js'
-import { PaymentCategory } from '@prisma/client'
+import { PaymentCategory, ConsignmentStatus } from '@prisma/client'
+
+const LIABILITY_STATUSES: ConsignmentStatus[] = ['ACCEPTED', 'COMPLETED']
+
+const num = (v: any) => Number(v || 0)
 
 export class PaymentService {
   static async createPayment(data: {
@@ -8,15 +12,44 @@ export class PaymentService {
     receiverId: string
     amount: number
     category?: PaymentCategory
+    consignmentId?: string
     notes?: string
   }) {
     const payer = await prisma.user.findUnique({ where: { id: data.payerId } })
     if (!payer) {
       throw new NotFoundError('Consignee payer not found')
     }
+    if (payer.role !== 'CONSIGNEE') {
+      throw new BadRequestError('Payer must be a consignee')
+    }
     const receiver = await prisma.user.findUnique({ where: { id: data.receiverId } })
     if (!receiver) {
       throw new NotFoundError('Consignor recipient not found')
+    }
+    if (receiver.role !== 'CONSIGNOR') {
+      throw new BadRequestError('Recipient must be a consignor')
+    }
+
+    if (data.amount <= 0) {
+      throw new BadRequestError('Amount must be greater than 0')
+    }
+
+    // If a consignment is referenced, the payment must be between its parties
+    if (data.consignmentId) {
+      const consignment = await prisma.consignment.findUnique({
+        where: { id: data.consignmentId },
+      })
+      if (!consignment) {
+        throw new NotFoundError('Consignment not found')
+      }
+      if (consignment.consigneeId !== data.payerId || consignment.consignorId !== data.receiverId) {
+        throw new BadRequestError('Payment consignment is not between this consignor and consignee')
+      }
+      if (!LIABILITY_STATUSES.includes(consignment.status)) {
+        throw new BadRequestError(
+          `Payments can only be recorded for consignments with status ${LIABILITY_STATUSES.join(' or ')}`
+        )
+      }
     }
 
     const reference = `CASH-${Date.now().toString().slice(-8)}`
@@ -26,6 +59,7 @@ export class PaymentService {
         reference,
         payerId: data.payerId,
         receiverId: data.receiverId,
+        consignmentId: data.consignmentId,
         amount: data.amount,
         category: data.category || 'SETTLEMENT',
         method: 'CASH',
@@ -35,6 +69,7 @@ export class PaymentService {
       include: {
         payer: { select: { id: true, firstName: true, lastName: true, email: true, role: true } },
         receiver: { select: { id: true, firstName: true, lastName: true, email: true, role: true } },
+        consignment: { select: { id: true, code: true, status: true } },
       },
     })
 
@@ -43,7 +78,7 @@ export class PaymentService {
       data: {
         userId: data.payerId,
         title: 'Cash Payment Recorded',
-        message: `Cash payment of ₦${data.amount} (${reference}) recorded by consignor ${payment.receiver.firstName} ${payment.receiver.lastName}`,
+        message: `Cash payment of ₦${data.amount} (${reference}) recorded by consignor ${payment.receiver.firstName} ${payment.receiver.lastName}. It has been applied to your outstanding balance.`,
         type: 'SUCCESS',
       },
     })
@@ -76,6 +111,7 @@ export class PaymentService {
         include: {
           payer: { select: { id: true, firstName: true, lastName: true, email: true, role: true } },
           receiver: { select: { id: true, firstName: true, lastName: true, email: true, role: true } },
+          consignment: { select: { id: true, code: true, status: true } },
         },
       }),
       prisma.payment.count({ where }),
@@ -93,59 +129,71 @@ export class PaymentService {
   }
 
   static async getPaymentSummary(userId: string, userRole: string) {
-    let totalSalesValue = 0
-    let totalCashPaid = 0
+    // The outstanding balance is mirrored on BOTH sides:
+    //   Liability (consigned value) = total value of consignments accepted by
+    //     the consignee (and therefore owed to the consignor), tracked at the
+    //     moment a consignment is accepted / handed over.
+    //   Deductions                = value of returned (unsold) goods
+    //   Credits (payments made)   = cash paid by the consignee / received by
+    //     the consignor (both SETTLEMENT and ADVANCE reduce the balance;
+    //     any excess becomes advance credit).
+    //   Outstanding balance       = consigned value - returns - payments
+    const consignmentWhere =
+      userRole === 'CONSIGNEE'
+        ? { consigneeId: userId }
+        : { consignorId: userId }
 
-    if (userRole === 'CONSIGNEE') {
-      // Consignee sales total - what they owe to consignors + admin
-      // This is totalSaleAmount - consigneeEarnings (their commission)
-      const sales = await prisma.sale.findMany({
-        where: { consigneeId: userId },
-        select: { totalAmount: true, consigneeEarnings: true },
-      })
-      // What consignee owes = total amount - their commission (goes to consignors + admin)
-      totalSalesValue = sales.reduce((acc, s) => acc + (Number(s.totalAmount) - Number(s.consigneeEarnings)), 0)
+    const [consignedAgg, returnsAgg, paymentsAgg] = await Promise.all([
+      // Recorded total amount of every accepted/handed-over consignment.
+      prisma.consignment.aggregate({
+        where: { ...consignmentWhere, status: { in: LIABILITY_STATUSES } },
+        _sum: { totalAmount: true },
+      }),
+      // Value of goods returned (reduces what is owed).
+      prisma.return.aggregate({
+        where: {
+          status: { in: ['APPROVED', 'COMPLETED'] },
+          ...(userRole === 'CONSIGNEE'
+            ? { requestedBy: userId }
+            : { consignment: { consignorId: userId } }),
+        },
+        _sum: { value: true },
+      }),
+      // Cash paid by the consignee (payer) / received by the consignor.
+      prisma.payment.aggregate({
+        where: {
+          status: 'PAID',
+          ...(userRole === 'CONSIGNEE' ? { payerId: userId } : { receiverId: userId }),
+        },
+        _sum: { amount: true },
+      }),
+    ])
 
-      // Payments made by consignee
-      const payments = await prisma.payment.findMany({
-        where: { payerId: userId, status: 'PAID' },
-        select: { amount: true },
-      })
-      totalCashPaid = payments.reduce((acc, p) => acc + Number(p.amount), 0)
-    } else if (userRole === 'CONSIGNOR') {
-      // Consignor earnings - what they should receive (their share of sales)
-      const commissions = await prisma.commission.findMany({
-        where: { consignorId: userId },
-        select: { consignorShare: true },
-      })
-      totalSalesValue = commissions.reduce((acc, c) => acc + Number(c.consignorShare), 0)
+    const consignedValue = num(consignedAgg._sum?.totalAmount)
+    const returnValue = num(returnsAgg._sum?.value)
+    const totalCashPaid = num(paymentsAgg._sum?.amount)
 
-      // Payments received by consignor
-      const payments = await prisma.payment.findMany({
-        where: { receiverId: userId, status: 'PAID' },
-        select: { amount: true },
-      })
-      totalCashPaid = payments.reduce((acc, p) => acc + Number(p.amount), 0)
-    }
+    const balance = consignedValue - returnValue - totalCashPaid
+    const advanceAmount = Math.max(0, -balance)
+    const outstandingBalance = Math.max(0, balance)
 
-    const balance = totalSalesValue - totalCashPaid
     let paymentStatus = 'UNPAID'
-
-    if (totalCashPaid > totalSalesValue) {
+    if (consignedValue === 0) {
+      paymentStatus = totalCashPaid > 0 ? 'ADVANCE_CREDIT' : 'SETTLED'
+    } else if (advanceAmount > 0) {
       paymentStatus = 'ADVANCE_CREDIT'
-    } else if (balance <= 0 && totalSalesValue > 0) {
+    } else if (outstandingBalance <= 0 && totalCashPaid > 0) {
       paymentStatus = 'PAID'
-    } else if (totalCashPaid > 0 && totalCashPaid < totalSalesValue) {
+    } else if (totalCashPaid > 0) {
       paymentStatus = 'PARTIALLY_PAID'
-    } else if (totalSalesValue === 0 && totalCashPaid === 0) {
-      paymentStatus = 'SETTLED'
     }
 
     return {
-      totalSalesValue,
+      totalConsignedValue: consignedValue,
+      totalReturnValue: returnValue,
       totalCashPaid,
-      outstandingBalance: Math.max(0, balance),
-      advanceAmount: totalCashPaid > totalSalesValue ? totalCashPaid - totalSalesValue : 0,
+      outstandingBalance,
+      advanceAmount,
       paymentStatus,
     }
   }
